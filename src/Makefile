@@ -146,7 +146,7 @@ clean:
 
 .PHONY: help
 help:
-	- # make [compiler]   -- build M_unicode module and run test if no test log
+	- # make [compiler]   -- build modules and run test if no test log
 	- # run  [compiler]   -- run demo programs and app programs
 	- # test [compiler]   -- run test program (requires additional modules) 
 	- # man               -- show all manpages as text                      
