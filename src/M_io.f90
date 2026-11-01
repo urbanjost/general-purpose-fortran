@@ -1,13 +1,10 @@
 !-----------------------------------------------------------------------------------------------------------------------------------
-#include "../include/define_compiler.inc"
+#include "define_compiler.inc"
 !-----------------------------------------------------------------------------------------------------------------------------------
 !===================================================================================================================================
 MODULE M_io
 use, intrinsic :: iso_fortran_env, only : stdin=>input_unit, stdout=>output_unit, stderr=>error_unit
 use,intrinsic  :: iso_c_binding,   only : c_int, c_char
-use M_strings, only : merge_str, lower, notabs, s2v, isnumber, decodebase, s2vs, split, substitute, noesc, crop
-use M_uuid,    only : generate_uuid
-use M_journal, only : journal
 implicit none
 private
 integer,parameter,private:: sp=kind(1.0), dp=kind(1.0d0)
@@ -28,7 +25,6 @@ public filewrite
 public fileclose
 public filedelete
 public get_tmp
-public scratch
 public read_line
 public getline
 public read_table
@@ -37,8 +33,10 @@ public separator
 public lookfor
 public which
 public get_env
-public is_hidden_file
+public expand_env
+public get_arg
 public getname
+public is_hidden_file
 
 public putchar
 public getchar
@@ -64,6 +62,28 @@ interface filedelete
    module procedure filedelete_lun
 end interface
 
+integer,save,private       :: my_stdout=stdout
+logical,save               :: debug=.false.
+integer,save               :: last_int=0
+
+interface string_to_value
+   module procedure a2d, a2i
+end interface
+
+interface v2s
+   module procedure i2s
+end interface
+
+interface journal
+   !!module procedure flush_trail               ! journal()                ! no options
+   module procedure write_message_only        ! journal(c)               ! must have one string
+   module procedure where_write_message_all   ! journal(where,[g1-g9])   ! must have two strings
+   !!module procedure set_stdout_lun            ! journal(i)               ! first is not a string
+end interface journal
+
+interface str
+   module procedure msg_scalar, msg_one
+end interface str
 character(len=*),parameter,private :: gen='(*(g0,1x))'
 
 interface get_env
@@ -73,6 +93,14 @@ interface get_env
    module procedure get_env_character
    module procedure get_env_logical
 end interface get_env
+
+interface get_arg
+   module procedure get_arg_integer
+   module procedure get_arg_real
+   module procedure get_arg_double
+   module procedure get_arg_character
+   module procedure get_arg_logical
+end interface get_arg
 
 type :: force_keywd_hack  ! force keywords, using @awvwgk method
 end type force_keywd_hack
@@ -516,7 +544,7 @@ integer,save                 :: isep=-1
 character(len=4096)          :: name
 character(len=:),allocatable :: envnames(:)
 
-    existing=.false. ! prevent erroneous messages about using existing without initializing it
+    existing=.false. ! some compilers complain value not initialized
     ! NOTE:  A parallel code might theoretically use multiple OS
     !*!FORT BUG:if(sep_cache /= ' ')then  ! use cached value.
     !*!FORT BUG:    sep=sep_cache
@@ -1061,18 +1089,18 @@ class(*),intent(in)                      :: filename    ! filename to shlep
 character(len=1),allocatable,intent(out) :: text(:)     ! array to hold file
 integer,intent(out),optional             :: length      ! length of longest line
 integer,intent(out),optional             :: lines       ! number of lines
-integer                      :: nchars               ! holds size of file
-integer                      :: igetunit             ! use newunit=igetunit in f08
-integer                      :: iostat               ! used for I/O error status
-integer                      :: length_local
-integer                      :: lines_local
-integer                      :: i
-integer                      :: icount
-character(len=256)           :: message
-character(len=4096)          :: label
+integer :: nchars               ! holds size of file
+integer :: igetunit             ! use newunit=igetunit in f08
+integer :: iostat               ! used for I/O error status
+integer :: length_local
+integer :: lines_local
+integer :: i
+integer :: icount
+character(len=256)  :: message
+character(len=4096) :: label
 character(len=:),allocatable :: line
-   nchars=0     ! stop erroneous compiler warning about not being initialized
-   iostat=0     ! stop erroneous compiler warning about not being initialized
+   nchars=0
+   iostat=0
    length_local=0
    lines_local=0
    label=''
@@ -1439,7 +1467,7 @@ logical         :: lexist                                         ! returned fro
           cycle
       end select
       inquire( unit=i10, opened=lopen, exist=lexist, iostat=iostat )
-      if( iostat == 0 )then                                          ! no error on inquire
+      if( iostat == 0 )then                                       ! no error on inquire
          if(.not. lopen .and. lexist)then                         ! if unit number not in use, return it
             notopen = i10
             exit                                                  ! only need to find one, so return
@@ -1913,8 +1941,8 @@ logical                               :: verbose
          & 'STATUS=',trim(status)
    endif
    if(file /= ' ')then
-    open(file=file,newunit=lun,form=form,access=access,action=action,position=position,&
-            & status=status,iostat=iostat_local,iomsg=message)
+    open(file=file,newunit=lun,form=form,access=access,action=action,&
+            & position=position,status=status,iostat=iostat_local,iomsg=message)
    else
     open(newunit=lun,form=form,access=access,action=action,status='scratch',iostat=iostat_local,iomsg=message)
    endif
@@ -1951,7 +1979,7 @@ end function fileopen
 !!   A convenience command for closing a file that leaves an
 !!   error message in the current journal file if active.
 !!##OPTION
-!!   LUN  unit number to close
+!!   LUN     unit number to close
 !!##RETURNS
 !!   IOSTAT  status value from CLOSE
 !!##EXAMPLES
@@ -2803,135 +2831,6 @@ end function get_tmp
 !===================================================================================================================================
 !()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()!
 !===================================================================================================================================
-!>
-!!##NAME
-!!      scratch(3f) - [M_io:QUERY] Return the name of a scratch file
-!!      (LICENSE:PD)
-!!##SYNOPSIS
-!!
-!!     function scratch(prefix) result(tname)
-!!
-!!      character(len=:),allocatable         :: tname
-!!      character(len=*),intent(in),optional :: prefix
-!!##DESCRIPTION
-!!
-!!    Fortran supports non-retainable automatically deleted scratch files
-!!    via OPEN(STATUS='SCRATCH',...). However, there are circumstances
-!!    where a file with a unique name is required instead.
-!!
-!!    Specifying the pathname of a file can be required for performance
-!!    reasons, file space limitations, or to support the ability for other
-!!    processes or subprocesses to access the file.
-!!
-!!    By default SCRATCH(3f) Returns a unique filename for a scratch file
-!!    in the directory pointed to by the most common environment variables
-!!    used to designate a scratch directory.
-!!
-!!    The environment variables queried are $TMPDIR (the canonical
-!!    environment variable in Unix and POSIX used to specify a temporary
-!!    directory for scratch space) . If $TMPDIR is not set, $TEMP, $TEMPDIR,
-!!    and $TMP are examined in that order. If nothing is set "/tmp/" is used.
-!!
-!!##OPTIONS
-!!    prefix  an optional prefix for the leaf of the filename.
-!!            The prefix is used as-is if it contains the character "/" or "\".
-!!            A suffix
-!!            created by genuuid(3) is used to make the name unique.
-!!            Otherwise, the prefix is prefixed by the first value
-!!            that is not blank from the set
-!!            {$TMPDIR, $TEMP, $TEMPDIR, $TMP, /tmp}.
-!!
-!!            The default prefix is the basename of the program that
-!!            called the procedure (the name trimmed of directories and
-!!            anything from the right-most period in the name to the end
-!!            of the name).
-!!##RETURNS
-!!   + If a prefix is not supplied:
-!!
-!!       a filename whose basename is the current program followed by a UUID
-!!       ( Universal Unique IDentifier) with the prefix ".scr" in the current
-!!       temporary directory.
-!!
-!!   + if the prefix contains a slash or backslash:
-!!
-!!       The same as if a prefix is not supplied accept the prefix is assumed to
-!!       be a directory in which to create a file
-!!
-!!   + A prefix not containing a slash or backslash:
-!!
-!!       The same as if a prefix is not supplied accept the basename begins with
-!!       the given string instead of the current program name.
-!!
-!!##EXAMPLES
-!!
-!!   Sample:
-!!
-!!     program demo_scratch
-!!     use M_io, only : scratch
-!!     implicit none
-!!     write(*,*)'find good scratch file name candidates; one should test if writable'
-!!     call printit('JUNK:')
-!!     call printit('./')
-!!     call printit('/var/tmp/')
-!!     call printit('')
-!!     call printit()
-!!     contains
-!!     subroutine printit(NAME)
-!!     character(len=*),intent(in),optional :: NAME
-!!     if(present(NAME))then
-!!        write(*,'(a,t20,a)')NAME,scratch(NAME)
-!!     else
-!!        write(*,'(a,t20,a)')'*OT PRESENT*',scratch()
-!!     endif
-!!     end subroutine printit
-!!     end program demo_scratch
-!!
-!!   Results:
-!!
-!!    >  find good scratch file name candidates; one should test if writable
-!!    > JUNK:              /tmp/JUNK:405d766e-1320-4405-50e1-5d88fffbee9a.scr
-!!    > ./                 ./xx-901606b1-6ad2-4e96-6b17-e8bffedf2452.scr
-!!    > /var/tmp/          /var/tmp/xx-3f5c55fa-17ca-4020-4a05-a9d9cfad8dbe.scr
-!!    >                    /tmp/f10e0491-a2ff-4455-5ff6-55d7dfe7fa8c.scr
-!!    > *NOT PRESENT*      /tmp/xx-f4fed5f7-3694-4609-5af4-8902ffa75839.scr
-!!
-!!##AUTHOR
-!!    John S. Urban
-!!##LICENSE
-!!    Public Domain
-function scratch(prefix) result(tname)
-
-! ident_14="@(#) M_io scratch(3f) Return the name of a scratch file"
-
-character(len=*),intent(in),optional :: prefix
-character(len=:),allocatable         :: tname
-
-integer,parameter                    :: maxlen=4096
-character(len=maxlen)                :: path
-character(len=maxlen)                :: bname
-integer                              :: ilen
-character(len=1)                     :: sep
-   sep=separator()
-
-   if(present(prefix))then
-      ilen=len_trim(prefix)
-      if(index(prefix,'/')+index(prefix,'\') /= 0)then  ! if contains with / or \ do not use current temp directory but use as-is
-         if(prefix(ilen:ilen) == '/'.or.prefix(ilen:ilen) == '\')then ! assumed that the prefix is a directory name
-            call get_command_argument(number=0,value=path)
-            call splitpath(path,basename=bname)
-            tname=trim(prefix)//trim(bname)//'-'//generate_uuid()//'.scr'
-         else
-            tname=trim(prefix)//generate_uuid()//'.scr'
-         endif
-      else
-         tname=get_tmp()//trim(prefix)//generate_uuid()//'.scr'
-      endif
-   else
-      call get_command_argument(number=0,value=path)
-      call splitpath(path,basename=bname)
-      tname=get_tmp()//trim(bname)//'-'//generate_uuid()//'.scr'
-   endif
-end function scratch
 !===================================================================================================================================
 !()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()!
 !===================================================================================================================================
@@ -3015,7 +2914,7 @@ function rd_logical(prompt,default) result(out)
 !
 implicit none
 
-! ident_15="@(#) M_io rd_logical(3fp) ask for logical value from standard input with user-definable prompt"
+! ident_14="@(#) M_io rd_logical(3fp) ask for logical value from standard input with user-definable prompt"
 
 character(len=*),intent(in)  :: prompt
 logical,intent(in)           :: default
@@ -3067,7 +2966,7 @@ function rd_character(prompt,default) result(strout)
 !
 implicit none
 
-! ident_16="@(#) M_io rd_character(3fp) ask for string from standard input with user-definable prompt"
+! ident_15="@(#) M_io rd_character(3fp) ask for string from standard input with user-definable prompt"
 
 character(len=*),intent(in)  :: prompt
 character(len=*),intent(in)  :: default
@@ -3102,7 +3001,7 @@ end function rd_character
 function rd_doubleprecision(prompt,default,iostat) result(dvalue)
 implicit none
 
-! ident_17="@(#) M_io rd_doubleprecision(3fp) ask for number from standard input with user-definable prompt"
+! ident_16="@(#) M_io rd_doubleprecision(3fp) ask for number from standard input with user-definable prompt"
 
 doubleprecision              :: dvalue
 integer                      :: ivalue
@@ -3145,7 +3044,7 @@ end function rd_doubleprecision
 function rd_real(prompt,default,iostat) result(rvalue)
 implicit none
 
-! ident_18="@(#) M_io rd_real(3fp) ask for number from standard input with user-definable prompt"
+! ident_17="@(#) M_io rd_real(3fp) ask for number from standard input with user-definable prompt"
 
 real                         :: rvalue
 real(kind=dp)                :: dvalue
@@ -3166,7 +3065,7 @@ end function rd_real
 function rd_integer(prompt,default,iostat) result(ivalue)
 implicit none
 
-! ident_19="@(#) M_io rd_integer(3fp) ask for number from standard input with user-definable prompt"
+! ident_18="@(#) M_io rd_integer(3fp) ask for number from standard input with user-definable prompt"
 
 integer                      :: ivalue
 real(kind=dp)                :: dvalue
@@ -3817,10 +3716,10 @@ end function is_hidden_file
 !!    LUN could easily resolve this.
 !!
 !!##OPTIONS
-!!    FD    A Fortran unit number of a file opened for stream access
-!!    C     The next returned character if IOSTAT=0
-!!    IOSTAT   The error status returned by the last read. It is zero (0) if
-!!          no error occurred
+!!    FD      A Fortran unit number of a file opened for stream access
+!!    C       The next returned character if IOSTAT=0
+!!    IOSTAT  The error status returned by the last read. It is zero (0) if
+!!            no error occurred
 !!
 !!##EXAMPLES
 !!
@@ -4104,6 +4003,1930 @@ integer(kind=c_int) :: ich
 end function getchar
 !===================================================================================================================================
 !()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()!
+!===================================================================================================================================
+!>
+!!##NAME
+!!    expand_env(3f) - [M_io:QUERY] implements basic shell-style variable expansion
+!!    (LICENSE:PD)
+!!
+!!##SYNOPSIS
+!!
+!!    function expand_env(in) result(out)
+!!
+!!     character(len=1),intent(in)  :: in
+!!     character(len=:),allocatable :: out
+!!
+!!##DESCRIPTION
+!!
+!! expand_env(3f) implements basic shell-style variable expansion for
+!! environment variables and some pre-defined names.  That is, it scans for
+!! '$' and replaces '$VAR' or '${VAR}' with values from environment variables
+!! or pre-defined substitutions.
+!!
+!! Given a string containing "$VAR" and "${VAR}" strings it replaces it
+!! with the value of the environment variable "VAR".  If the environment
+!! variable name returns a null string or the variable is not defined,
+!! the following predefined names will be expanded:
+!!
+!!  o FILE:  same as value returned by GET_COMMAND_ARGUMENT(0,string)
+!!  o 0,1,2,....: same as value returned by GET_COMMAND_ARGUMENT(N,string)
+!!  o *: all command line arguments from 1 to N joined with a space separator
+!!
+!!  o COMPILER: same as value returned by COMPILER_VERSION() intrinsic
+!!  o COMPILER_OPTIONS: same as value returned by COMPILER__OPTIONS() intrinsic
+!!
+!!  o DATE: returns a string of the form CCYY-MM-DD
+!!  o TIME: returns a string of the form HH:MM:SS
+!!  o ZONE: returns a string of the form (+-)HHMM, representing the
+!!          difference with respect to Coordinated Universal Time (UTC)
+!!  o TIMEZONE:  CCYY-MM-DDTHH:MM:SS
+!!
+!!##OPTIONS
+!!    A string containing names of the syntax $VAR or ${VAR} in addition to
+!!    plain text not to be expanded.
+!!
+!!##RETURNS
+!!    A string where $VAR and ${VAR} are replaced with the value of the
+!!    environment variable. If the returned value is null several predefined
+!!    variable names will be expanded per the table above.
+!!
+!!##EXAMPLES
+!!
+!!    Sample program
+!!
+!!     program demo_expand_env
+!!     use M_io, only : expand_env
+!!     implicit none
+!!     integer                       :: i
+!!     character(len=:), allocatable :: expanded
+!!     character(len=*), parameter   :: tests(*) = [ character(len=80) :: &
+!!      "-------------- Testing Pure Fortran Word Expansion --------------",&
+!!      " scratch space is $TMP for $USER with home directory  ${HOME}",    &
+!!      " DATE is $DATE TIME is 22:29:02 ZONE is $ZONE TIMESTAMP $TIMESTAMP",&
+!!      " FILE is $FILE ARGS: 0: $0 1: $1 2: $2 3: $3",                     &
+!!      " COMPILER is $COMPILER COMPILER_OPTIONS are ${COMPILER_OPTIONS}",  &
+!!      " ${0} versus M_io.FF  $0 versus $FILE",                            &
+!!      " All arguments is ${0} ${*}",                                      &
+!!      " unknown $UNKNOWN incorrect ${ A B C} but syntax OK",              &
+!!      " Bad $  ${  and stuff $UNKNOWN ${ A B C}",                         &
+!!      ""]
+!!
+!!        do i = 1,size(tests)
+!!           expanded=expand_env(tests(i))
+!!           print '(A)', "Input:  "//trim(tests(i))
+!!           print '(A)', "Result: "//expanded
+!!           print '(A)', ""
+!!        enddo
+!!
+!!     end program demo_expand_env
+!!
+!!##SEE ALSO
+!!    wordexp(3c) and POSIX shell string expansion
+!!##AUTHOR
+!!    John S. Urban
+!!##LICENSE
+!!    Public Domain
+function expand_env(input_str) result(output_str)
+!
+! implements basic shell-style variable expansion ($VAR) for environment variables and some pre-defined names
+! That is, it scans for '$' and replaces '$VAR' or '${VAR}' with values from environment variables or pre-defined substitutions
+!
+use,intrinsic :: iso_fortran_env, only : compiler_version, compiler_options
+character(len=*), intent(in)  :: input_str
+character(len=:), allocatable :: in
+character(len=:), allocatable :: output_str
+integer                       :: i, j, k
+integer                       :: iarg
+integer                       :: input_len
+integer                       :: var_start, var_end
+character(len=:), allocatable :: var_name, var_val, temp
+character,parameter           :: &
+& int*(*)  = '1234567890',                 &
+& low*(*)  = 'abcdefghijklmnopqrstuvwxyz', &
+& upp*(*)  = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', &
+& punc*(*) = "!""#$%&’()*+,‐./:;<=>?@[\]ˆ_‘{|}˜"
+
+output_str = ""
+input_len = len(input_str)
+in = input_str//'  '
+i = 1
+var_name = ''
+var_val = ''
+temp = ''
+
+do while (i <= input_len)
+   if ( in(i:i) == '$' ) then
+      if ( i >= input_len )exit ! syntax error with line ending in $
+      var_start = i + 1
+         ! Handle bracketed syntax ${VAR}
+      if (in(var_start:var_start) == '{') then
+         var_start = var_start + 1
+         var_end = var_start + 1
+         do while (var_end <= input_len )
+            if (in(var_end:var_end) == '}') exit
+            var_end = var_end + 1
+         enddo
+         var_name = in(var_start:var_end-1)
+         i = var_end + 1
+      else
+            ! Handle unbracketed syntax $VAR (stops if not [A-Za-z0-9_]
+         var_end = var_start
+         do while (var_end <= input_len)
+            if (index(int//low//upp//'_',in(var_end:var_end)).eq.0)exit
+            var_end = var_end + 1
+         enddo
+         var_name = in(var_start:var_end-1)
+         i = var_end
+      endif
+         ! Fetch the environment variable value natively in Fortran
+      if(var_name.ne.'')then
+         var_val = get_env(var_name)
+      else
+         var_val = ''
+      endif
+      if (var_val=='') then
+         select case (var_name)
+         case ('DATE')
+            var_val = repeat(' ',8)
+            call date_and_time(date=var_val)
+            var_val = var_val(1:4)//'-'//var_val(5:6)//'-'//var_val(7:8)
+         case ('TIME')
+            var_val = repeat(' ',10)
+            call date_and_time(time=var_val)
+            var_val = var_val(1:2)//':'//var_val(3:4)//':'//var_val(5:6)
+         case ('ZONE')
+            var_val = repeat(' ',5)
+            call date_and_time(zone=var_val)
+         case ('TIMESTAMP')
+            var_val = repeat(' ',8)
+            call date_and_time(date=var_val)
+            temp = var_val(1:4)//'-'//var_val(5:6)//'-'//var_val(7:8)
+            var_val = repeat(' ',10)
+            call date_and_time(time=var_val)
+            temp = temp//'T'//var_val(1:2)//':'//var_val(3:4)//':'//var_val(5:6)
+            var_val = repeat(' ',5)
+            call date_and_time(zone=var_val)
+            var_val = temp//var_val
+         case ('FILE')
+            var_val = get_arg(0)
+         case ('COMPILER')
+            var_val = compiler_version()
+         case ('COMPILER_OPTIONS')
+            var_val = compiler_options()
+         case ('*')
+            var_val = ''
+            do j = 1,command_argument_count()
+               var_val = var_val//get_arg(j)//' '
+            enddo
+            var_val = trim(var_val)
+         case default  ! $NNN is command argument
+            if(var_name.eq.'')then ! syntax error
+               var_val=''
+            elseif (verify(trim(var_name), '0123456789') == 0 ) then ! determine if string is a valid integer
+               var_name = var_name//repeat(' ',9)
+               read(var_name,'(i9)')iarg
+               var_val = get_arg(iarg)
+            else  ! variable with blank value, unknown variable, or syntax error
+               var_val = ''
+            endif
+         end select
+      endif
+      output_str = output_str//var_val
+      var_val = ''
+   else
+      ! regular character, not part of variable name
+      output_str = output_str//in(i:i)
+      i = i + 1
+   endif
+enddo
+end function expand_env
+!===================================================================================================================================
+!()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()!
+!===================================================================================================================================
+!>
+!!##NAME
+!!    get_arg(3f) - [M_io:QUERY] implements basic shell-style variable expansion
+!!    (LICENSE:PD)
+!!
+!!##SYNOPSIS
+!!
+!!    function get_arg(n,default,ierr) result(arg)
+!!
+!!      integer,intent(in)           :: n
+!!      integer|real|doubleprecision|character|logical :: default
+!!      integer,intent(out),optional :: ierr
+!!      character(len=:),allocatable :: arg
+!!
+!!##DESCRIPTION
+!!
+!! get_arg(3f) returns the Nth command line argument.
+!!
+!!##OPTIONS
+!!    n        The number of the argument, from 0 to the count of the
+!!             total number of arguments.
+!!    default  The value to return if the argument is not present. The
+!!             type of the value determines the type of the returned
+!!             value. It may be REAL, DOUBLE_PRECISION, INTEGER, CHARACTER,
+!!             or LOGICAL.  The default type returned is CHARACTER.
+!!
+!!##RETURNS
+!!    arg      The value of the Nth command line argument after attempting
+!!             to convert it to the same type as DEFAULT.
+!!
+!!    ierr     zero if no error occurred. Keyword syntax is required.
+!!
+!!##EXAMPLES
+!!
+!!
+!!    Sample program
+!!
+!!     program demo_get_arg
+!!     use M_io, only : get_arg
+!!     implicit none
+!!     integer                       :: i
+!!     character(len=:), allocatable :: expanded
+!!
+!!        print '(A)', 'The program name is '//get_arg(0)
+!!
+!!        do i = 1,command_argument_count()
+!!           expanded=get_arg(i)
+!!           print '(A)', expanded
+!!        enddo
+!!
+!!     end program demo_get_arg
+!!
+!!##SEE ALSO
+!!     get_command_argument(3f), command_argument_count(3f)
+!!
+!!##AUTHOR
+!!    John S. Urban
+!!
+!!##LICENSE
+!!    Public Domain
+function get_arg_character(n,default,force_keywd,ierr) result(arg)
+integer,intent(in)                           :: n
+character(len=*),intent(in),optional         :: default
+type(force_keywd_hack), optional, intent(in) :: force_keywd
+integer,intent(out),optional                 :: ierr
+integer                                      :: argument_length, istat
+character(len=:),allocatable                 :: arg
+   !
+   ! allocate string big enough to hold command line argument
+   !
+   call get_command_argument( number=n, length=argument_length )
+   if (allocated(arg))deallocate( arg )
+   allocate(character(len=argument_length) :: arg )
+   call get_command_argument(n, arg, status=istat )
+   if(arg.eq.'')arg=default
+   if (present(ierr)) ierr = istat
+end function get_arg_character
+
+function get_arg_real(n,DEFAULT,force_keywd,ierr) result(VALUE)
+integer,intent(in)                           :: n
+real,intent(in)                              :: DEFAULT
+type(force_keywd_hack), optional, intent(in) :: force_keywd
+integer,intent(out),optional                 :: ierr
+real                                         :: VALUE
+integer                                      :: iostat
+character(len=255)                           :: iomsg, fmt
+character(len=:),allocatable                 :: string
+   STRING=get_arg_character(n,'')
+   iostat=0
+   iomsg=''
+   if(STRING.eq.'')then
+      VALUE=DEFAULT
+   else
+      write(fmt,'(*(g0))')'(g',max(1,len(string)),'.0)'
+      string=string//' '
+      read(STRING,fmt,iostat=iostat,iomsg=iomsg)value
+      if(iostat.ne.0)then
+         value=-huge(0.0)
+      endif
+   endif
+   if(present(ierr))then
+      ierr=iostat
+   elseif(iostat.ne.0)then
+      write(stderr,'(a)')'<ERROR>*get_env* n=',n,' STRING='//STRING//':'//trim(iomsg)
+   endif
+end function get_arg_real
+
+function get_arg_double(n,DEFAULT,force_keywd,ierr) result(VALUE)
+integer,intent(in)                           :: n
+doubleprecision,intent(in)                   :: DEFAULT
+type(force_keywd_hack), optional, intent(in) :: force_keywd
+integer,intent(out),optional                 :: ierr
+doubleprecision                              :: VALUE
+character(len=:),allocatable                 :: STRING
+integer                                      :: iostat
+character(len=255)                           :: iomsg, fmt
+   STRING=get_arg_character(n,'')
+   iostat=0
+   iomsg=''
+   if(STRING.eq.'')then
+      VALUE=DEFAULT
+   else
+      write(fmt,'(*(g0))')'(g',max(1,len(string)),'.0)'
+      string=string//' '
+      read(STRING,fmt,iostat=iostat,iomsg=iomsg)value
+      if(iostat.ne.0)then
+         value=-huge(0.0d0)
+      endif
+   endif
+   if(present(ierr))then
+      ierr=iostat
+   elseif(iostat.ne.0)then
+      write(stderr,'(a)')'<ERROR>*get_env* n=',n,' STRING='//STRING//':'//trim(iomsg)
+   endif
+end function get_arg_double
+
+function get_arg_integer(n,DEFAULT,force_keywd,ierr) result(VALUE)
+integer,intent(in)                           :: n
+integer,intent(in)                           :: DEFAULT
+type(force_keywd_hack), optional, intent(in) :: force_keywd
+integer,intent(out),optional                 :: ierr
+integer                                      :: VALUE
+character(len=:),allocatable                 :: STRING
+integer                                      :: iostat
+character(len=255)                           :: iomsg, fmt
+   STRING=get_arg_character(n,'')
+   iostat=0
+   iomsg=''
+   if(STRING.eq.'')then
+      VALUE=DEFAULT
+      iostat=0
+   else
+      write(fmt,'(*(g0))')'(i',max(1,len(string)),')'
+      string=string//' '
+      read(STRING,fmt,iostat=iostat,iomsg=iomsg)value
+      if(iostat.ne.0)then
+         value=-huge(0)
+      endif
+   endif
+   if(present(ierr))then
+      ierr=iostat
+   elseif(iostat.ne.0)then
+      write(stderr,'(a)')'<ERROR>*get_env* n=',n,' STRING='//STRING//':'//trim(iomsg)
+   endif
+end function get_arg_integer
+
+function get_arg_logical(n,DEFAULT,force_keywd,ierr) result(VALUE)
+integer,intent(in)                           :: n
+logical,intent(in)                           :: DEFAULT
+type(force_keywd_hack), optional, intent(in) :: force_keywd
+integer,intent(out),optional                 :: ierr
+logical                                      :: VALUE
+character(len=:),allocatable                 :: STRING
+integer                                      :: iostat
+character(len=255)                           :: iomsg, fmt
+character(len=1)                             :: ch
+   STRING=get_arg_character(n,'',ierr=iostat)
+   if(iostat.ne.0)then
+      VALUE=.false.
+   elseif(STRING.eq.'')then
+      VALUE=DEFAULT
+      iostat=0
+   else
+      string=string//'  '
+      ch=string(1:1)
+      if(ch.eq.'.')ch=string(2:2)
+      select case(ch)
+      case('t','T','y','Y')
+         value=.true.
+      case('f','F','n','N')
+         value=.false.
+       case default
+         value=.false.
+      end select
+   endif
+   if(present(ierr))then
+      ierr=iostat
+   elseif(iostat.ne.0)then
+      write(stderr,'(a)')'<ERROR>*get_env* n=',n,' STRING='//STRING//':'//trim(iomsg)
+   endif
+end function get_arg_logical
+!===================================================================================================================================
+!()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()!
+!===================================================================================================================================
+!===================================================================================================================================
+!()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()!
+!===================================================================================================================================
+! routines from other modules to make this one stand-alone
+!     XX                    XX       X
+!      X                     X                              X
+!      X                     X                              X
+!  XXXXX  XX  XX  XXXXXX     X     XXX     XXXXX   XXXX    XXXX    XXXXX   XXXXX
+! X    X   X   X   X    X    X       X    X     X      X    X     X     X X     X
+! X    X   X   X   X    X    X       X    X        XXXXX    X     XXXXXXX  XXX
+! X    X   X   X   X    X    X       X    X       X    X    X     X           XX
+! X    X   X  XX   X    X    X       X    X     X X    X    X  X  X     X X     X
+!  XXXXXX   XX XX  XXXXX   XXXXX   XXXXX   XXXXX   XXXX X    XX    XXXXX   XXXXX
+!                  X
+!                 XXX
+!===================================================================================================================================
+!()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()!
+!===================================================================================================================================
+function lenset(line,length) result(strout)
+
+!character(len=*),parameter::ident_36="@(#)M_strings::lenset(3f): return string trimmed or padded to specified length"
+
+character(len=*),intent(in)  ::  line
+integer,intent(in)           ::  length
+character(len=length)        ::  strout
+   strout=line
+end function lenset
+!===================================================================================================================================
+!()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()!
+!===================================================================================================================================
+subroutine a2i(chars,valu,ierr)
+
+!character(len=*),parameter::ident_41="@(#)M_strings::a2i(3fp): subroutine returns integer value from string"
+
+character(len=*),intent(in) :: chars                      ! input string
+integer,intent(out)         :: valu                       ! value read from input string
+integer,intent(out)         :: ierr                       ! error flag (0 == no error)
+doubleprecision             :: valu8
+   valu8=0.0d0
+   call a2d(chars,valu8,ierr,onerr=0.0d0)
+   if(valu8 <= huge(valu))then
+      if(valu8 <= huge(valu))then
+         valu=int(valu8)
+      else
+         write(*,*)'sc','*a2i*','- value too large',valu8,'>',huge(valu)
+         valu=huge(valu)
+         ierr=-1
+      endif
+   endif
+end subroutine a2i
+!----------------------------------------------------------------------------------------------------------------------------------
+subroutine a2d(chars,valu,ierr,onerr)
+
+!character(len=*),parameter::ident_42="@(#)M_strings::a2d(3fp): subroutine returns double value from string"
+
+!     1989,2016 John S. Urban.
+!
+!  o  works with any g-format input, including integer, real, and exponential.
+!  o  if an error occurs in the read, iostat is returned in ierr and value is set to zero.  if no error occurs, ierr=0.
+!  o  if the string happens to be 'eod' no error message is produced so this string may be used to act as an end-of-data.
+!     IERR will still be non-zero in this case.
+!----------------------------------------------------------------------------------------------------------------------------------
+character(len=*),intent(in)  :: chars                        ! input string
+character(len=:),allocatable :: local_chars
+doubleprecision,intent(out)  :: valu                         ! value read from input string
+integer,intent(out)          :: ierr                         ! error flag (0 == no error)
+class(*),optional,intent(in) :: onerr
+!----------------------------------------------------------------------------------------------------------------------------------
+character(len=*),parameter   :: fmt="('(bn,g',i5,'.0)')"     ! format used to build frmt
+character(len=15)            :: frmt                         ! holds format built to read input string
+character(len=256)           :: msg                          ! hold message from I/O errors
+integer                      :: intg
+integer                      :: pnd
+integer                      :: basevalue, ivalu
+character(len=3),save        :: nan_string='NaN'
+!----------------------------------------------------------------------------------------------------------------------------------
+   ierr=0                                                       ! initialize error flag to zero
+   local_chars=chars
+   msg=''
+   if(len(local_chars) == 0)local_chars=' '
+   call substitute(local_chars,',','')                          ! remove any comma characters
+   pnd=scan(local_chars,'#:')
+   if(pnd /= 0)then
+      write(frmt,fmt)pnd-1                                      ! build format of form '(BN,Gn.0)'
+      read(local_chars(:pnd-1),fmt=frmt,iostat=ierr,iomsg=msg)basevalue   ! try to read value from string
+      if(decodebase(local_chars(pnd+1:),basevalue,ivalu))then
+         valu=real(ivalu,kind=kind(0.0d0))
+      else
+         valu=0.0d0
+         ierr=-1
+      endif
+   else
+      select case(local_chars(1:1))
+      case('z','Z','h','H')                                     ! assume hexadecimal
+         frmt='(Z'//v2s(len(local_chars))//')'
+         read(local_chars(2:),frmt,iostat=ierr,iomsg=msg)intg
+         valu=dble(intg)
+      case('b','B')                                             ! assume binary (base 2)
+         frmt='(B'//v2s(len(local_chars))//')'
+         read(local_chars(2:),frmt,iostat=ierr,iomsg=msg)intg
+         valu=dble(intg)
+      case('o','O')                                             ! assume octal
+         frmt='(O'//v2s(len(local_chars))//')'
+         read(local_chars(2:),frmt,iostat=ierr,iomsg=msg)intg
+         valu=dble(intg)
+      case default
+         write(frmt,fmt)len(local_chars)                        ! build format of form '(BN,Gn.0)'
+         read(local_chars,fmt=frmt,iostat=ierr,iomsg=msg)valu   ! try to read value from string
+      end select
+   endif
+   if(ierr /= 0)then                                            ! if an error occurred ierr will be non-zero.
+      if(present(onerr))then
+         select type(onerr)
+         type is (integer)
+            valu=onerr
+         type is (real)
+            valu=onerr
+         type is (doubleprecision)
+            valu=onerr
+         end select
+      else                                                      ! set return value to NaN
+         read(nan_string,'(g3.3)')valu
+      endif
+      if(local_chars /= 'eod')then                           ! print warning message except for special value "eod"
+         write(*,*)'sc','*a2d* - cannot produce number from string ['//trim(chars)//']'
+         if(msg /= '')then
+            write(*,*)'*a2d* - ['//trim(msg)//']'
+         endif
+      endif
+   endif
+end subroutine a2d
+!===================================================================================================================================
+!()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()!
+!===================================================================================================================================
+doubleprecision function s2v(chars,ierr,onerr)
+!  1989 John S. Urban
+
+!character(len=*),parameter::ident_43="@(#)M_strings::s2v(3f): returns doubleprecision number from string"
+
+
+character(len=*),intent(in)  :: chars
+integer,optional             :: ierr
+doubleprecision              :: valu
+integer                      :: ierr_local
+class(*),intent(in),optional :: onerr
+
+   ierr_local=0
+   if(present(onerr))then
+      call a2d(chars,valu,ierr_local,onerr)
+   else
+      call a2d(chars,valu,ierr_local)
+   endif
+   if(present(ierr))then ! if error is not returned stop program on error
+      ierr=ierr_local
+      s2v=valu
+   elseif(ierr_local /= 0)then
+      write(*,*)'*s2v* stopped while reading '//trim(chars)
+      stop 1
+   else
+      s2v=valu
+   endif
+end function s2v
+!===================================================================================================================================
+! calls to s2v(3f) for extending intrinsics int(3f), real(3f), dble(3f)
+!===================================================================================================================================
+doubleprecision function dble_s2v(chars)
+character(len=*),intent(in) :: chars
+   dble_s2v=s2v(chars)
+end function dble_s2v
+!===================================================================================================================================
+real function real_s2v(chars)
+character(len=*),intent(in) :: chars
+   real_s2v=real(s2v(chars))
+end function real_s2v
+!===================================================================================================================================
+integer function int_s2v(chars)
+character(len=*),intent(in) :: chars
+   int_s2v=int(s2v(chars))
+end function int_s2v
+!===================================================================================================================================
+function ints_s2v(chars)
+integer,allocatable         :: ints_s2v(:)
+character(len=*),intent(in) :: chars(:)
+integer                     :: i,isize
+   isize=size(chars)
+   allocate(ints_s2v(isize))
+   do i=1,isize
+      ints_s2v(i)=int(s2v(chars(i)))
+   enddo
+end function ints_s2v
+!===================================================================================================================================
+function reals_s2v(chars)
+real,allocatable            :: reals_s2v(:)
+character(len=*),intent(in) :: chars(:)
+integer                     :: i,isize
+   isize=size(chars)
+   allocate(reals_s2v(isize))
+   do i=1,isize
+      reals_s2v(i)=real(s2v(chars(i)))
+   enddo
+end function reals_s2v
+!===================================================================================================================================
+function dbles_s2v(chars)
+doubleprecision,allocatable :: dbles_s2v(:)
+character(len=*),intent(in) :: chars(:)
+integer                     :: i,isize
+   isize=size(chars)
+   allocate(dbles_s2v(isize))
+   do i=1,isize
+      dbles_s2v(i)=s2v(chars(i))
+   enddo
+end function dbles_s2v
+!===================================================================================================================================
+!()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()())()()()()()()()()()()()()!
+!===================================================================================================================================
+function s2vs(string,delim) result(darray)
+
+!character(len=*),parameter::ident_55="@(#)M_strings::s2vs(3f): function returns array of values from a string"
+
+character(len=*),intent(in)        :: string                       ! keyword to retrieve value for from dictionary
+character(len=*),optional          :: delim                        ! delimiter characters
+character(len=:),allocatable       :: delim_local
+doubleprecision,allocatable        :: darray(:)                    ! function type
+
+character(len=:),allocatable       :: carray(:)                    ! convert value to an array using split(3f)
+integer                            :: i
+integer                            :: ier
+!-----------------------------------------------------------------------------------------------------------------------------------
+   if(present(delim))then
+      delim_local=delim
+   else
+      delim_local=' ;,'
+   endif
+!-----------------------------------------------------------------------------------------------------------------------------------
+   call split(string,carray,delimiters=delim_local)         ! split string into an array
+   allocate(darray(size(carray)))                           ! create the output array
+   do i=1,size(carray)
+      call string_to_value(carray(i), darray(i), ier)       ! convert the string to a numeric value
+   enddo
+!-----------------------------------------------------------------------------------------------------------------------------------
+end function s2vs
+!===================================================================================================================================
+!()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()!
+!===================================================================================================================================
+logical function decodebase(string,basein,out_baseten)
+implicit none
+
+!character(len=*),parameter::ident_72="@(#)M_strings::decodebase(3f): convert whole number string in base [2-36] to base 10 number"
+
+character(len=*),intent(in)  :: string
+integer,intent(in)           :: basein
+integer,intent(out)          :: out_baseten
+
+character(len=len(string))   :: string_local
+integer           :: long, i, j, k
+real              :: y
+real              :: mult
+character(len=1)  :: ch
+real,parameter    :: XMAXREAL=real(huge(1))
+integer           :: out_sign
+integer           :: basein_local
+integer           :: ipound
+integer           :: ierr
+
+  string_local=upper(trim(adjustl(string)))
+  decodebase=.false.
+
+  ipound=index(string_local,'#')                                       ! determine if in form [-]base#whole
+  if(basein == 0.and.ipound > 1)then                                  ! split string into two values
+     call string_to_value(string_local(:ipound-1),basein_local,ierr)   ! get the decimal value of the base
+     string_local=string_local(ipound+1:)                              ! now that base is known make string just the value
+     if(basein_local >= 0)then                                         ! allow for a negative sign prefix
+        out_sign=1
+     else
+        out_sign=-1
+     endif
+     basein_local=abs(basein_local)
+  else                                                                 ! assume string is a simple positive value
+     basein_local=abs(basein)
+     out_sign=1
+  endif
+
+  out_baseten=0
+  y=0.0
+  ALL: if(basein_local<2.or.basein_local>36) then
+    print *,'(*decodebase* ERROR: Base must be between 2 and 36. base=',basein_local
+  else ALL
+     out_baseten=0;y=0.0; mult=1.0
+     long=LEN_TRIM(string_local)
+     do i=1, long
+        k=long+1-i
+        ch=string_local(k:k)
+        if(ch == '-'.and.k == 1)then
+           out_sign=-1
+           cycle
+        endif
+        if(ch<'0'.or.ch>'Z'.or.(ch>'9'.and.ch<'A'))then
+           write(*,*)'*decodebase* ERROR: invalid character ',ch
+           exit ALL
+        endif
+        if(ch<='9') then
+              j=IACHAR(ch)-IACHAR('0')
+        else
+              j=IACHAR(ch)-IACHAR('A')+10
+        endif
+        if(j>=basein_local)then
+           exit ALL
+        endif
+        y=y+mult*j
+        if(mult>XMAXREAL/basein_local)then
+           exit ALL
+        endif
+        mult=mult*basein_local
+     enddo
+     decodebase=.true.
+     out_baseten=nint(out_sign*y)*sign(1,basein)
+  endif ALL
+end function decodebase
+!===================================================================================================================================
+!()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()!
+!===================================================================================================================================
+subroutine trimzeros(string)
+
+!character(len=*),parameter::ident_50="@(#)M_strings::trimzeros(3fp): Delete trailing zeros from numeric decimal string"
+
+! if zero needs added at end assumes input string has room
+character(len=*)             :: string
+character(len=len(string)+2) :: str
+character(len=len(string))   :: exp          ! the exponent string if present
+integer                      :: ipos         ! where exponent letter appears if present
+integer                      :: i, ii
+   str=string                                ! working copy of string
+   ipos=scan(str,'eEdD')                     ! find end of real number if string uses exponent notation
+   if(ipos>0) then                           ! letter was found
+      exp=str(ipos:)                         ! keep exponent string so it can be added back as a suffix
+      str=str(1:ipos-1)                      ! just the real part, exponent removed will not have trailing zeros removed
+   endif
+   if(index(str,'.') == 0)then               ! if no decimal character in original string add one to end of string
+      ii=len_trim(str)
+      str(ii+1:ii+1)='.'                     ! add decimal to end of string
+   endif
+   do i=len_trim(str),1,-1                   ! scanning from end find a non-zero character
+      select case(str(i:i))
+      case('0')                              ! found a trailing zero so keep trimming
+         cycle
+      case('.')                              ! found a decimal character at end of remaining string
+         if(i <= 1)then
+            str='0'
+         else
+            str=str(1:i-1)
+         endif
+         exit
+      case default
+         str=str(1:i)                        ! found a non-zero character so trim string and exit
+         exit
+      end select
+   end do
+   if(ipos>0)then                            ! if originally had an exponent place it back on
+      string=trim(str)//trim(exp)
+   else
+      string=str
+   endif
+end subroutine trimzeros
+!===================================================================================================================================
+!()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()!
+!===================================================================================================================================
+subroutine substitute(targetline,old,new,ierr,start,end)
+
+!character(len=*),parameter::ident_11="@(#)M_strings::substitute(3f): Globally substitute one substring for another in string"
+
+!-----------------------------------------------------------------------------------------------------------------------------------
+character(len=*)               :: targetline         ! input line to be changed
+character(len=*),intent(in)    :: old                ! old substring to replace
+character(len=*),intent(in)    :: new                ! new substring
+integer,intent(out),optional   :: ierr               ! error code. if ierr = -1 bad directive, >=0 then ierr changes made
+integer,intent(in),optional    :: start              ! start sets the left margin
+integer,intent(in),optional    :: end                ! end sets the right margin
+!-----------------------------------------------------------------------------------------------------------------------------------
+character(len=len(targetline)) :: dum1               ! scratch string buffers
+integer                        :: ml, mr, ier1
+integer                        :: maxlengthout       ! MAXIMUM LENGTH ALLOWED FOR NEW STRING
+integer                        :: original_input_length
+integer                        :: len_old, len_new
+integer                        :: ladd
+integer                        :: ir
+integer                        :: ind
+integer                        :: il
+integer                        :: id
+integer                        :: ic
+integer                        :: ichar
+!-----------------------------------------------------------------------------------------------------------------------------------
+   if (present(start)) then                            ! optional starting column
+      ml=start
+   else
+      ml=1
+   endif
+   if (present(end)) then                              ! optional ending column
+      mr=end
+   else
+      mr=len(targetline)
+   endif
+!-----------------------------------------------------------------------------------------------------------------------------------
+   ier1=0                                              ! initialize error flag/change count
+   maxlengthout=len(targetline)                        ! max length of output string
+   original_input_length=len_trim(targetline)          ! get non-blank length of input line
+   dum1(:)=' '                                         ! initialize string to build output in
+   id=mr-ml                                            ! check for window option !! change to optional parameter(s)
+!-----------------------------------------------------------------------------------------------------------------------------------
+   len_old=len(old)                                    ! length of old substring to be replaced
+   len_new=len(new)                                    ! length of new substring to replace old substring
+   if(id <= 0)then                                     ! no window so change entire input string
+      il=1                                             ! il is left margin of window to change
+      ir=maxlengthout                                  ! ir is right margin of window to change
+      dum1(:)=' '                                      ! begin with a blank line
+   else                                                ! if window is set
+      il=ml                                            ! use left margin
+      ir=min0(mr,maxlengthout)                         ! use right margin or rightmost
+      dum1=targetline(:il-1)                           ! begin with what's below margin
+   endif                                               ! end of window settings
+!-----------------------------------------------------------------------------------------------------------------------------------
+   if(len_old == 0)then                                ! c//new/ means insert new at beginning of line (or left margin)
+      ichar=len_new + original_input_length
+      if(ichar > maxlengthout)then
+         write(*,*)'*substitute* new line will be too long'
+         ier1=-1
+         if (present(ierr))ierr=ier1
+         return
+      endif
+      if(len_new > 0)then
+         dum1(il:)=new(:len_new)//targetline(il:original_input_length)
+      else
+         dum1(il:)=targetline(il:original_input_length)
+      endif
+      targetline(1:maxlengthout)=dum1(:maxlengthout)
+      ier1=1                                           ! made one change. actually, c/// should maybe return 0
+      if(present(ierr))ierr=ier1
+      return
+   endif
+!-----------------------------------------------------------------------------------------------------------------------------------
+   ichar=il                                            ! place to put characters into output string
+   ic=il                                               ! place looking at in input string
+   loop: do
+      ind=index(targetline(ic:),old(:len_old))+ic-1    ! try to find start of old string in remaining part of input in change window
+      if(ind == ic-1.or.ind > ir)then                 ! did not find old string or found old string past edit window
+         exit loop                                     ! no more changes left to make
+      endif
+      ier1=ier1+1                                      ! found an old string to change, so increment count of changes
+      if(ind > ic)then                                ! if found old string past at current position in input string copy unchanged
+         ladd=ind-ic                                   ! find length of character range to copy as-is from input to output
+         if(ichar-1+ladd > maxlengthout)then
+            ier1=-1
+            exit loop
+         endif
+         dum1(ichar:)=targetline(ic:ind-1)
+         ichar=ichar+ladd
+      endif
+      if(ichar-1+len_new > maxlengthout)then
+         ier1=-2
+         exit loop
+      endif
+      if(len_new /= 0)then
+         dum1(ichar:)=new(:len_new)
+         ichar=ichar+len_new
+      endif
+      ic=ind+len_old
+   enddo loop
+!-----------------------------------------------------------------------------------------------------------------------------------
+   select case (ier1)
+   case (:-1)
+      write(*,*)'*substitute* new line will be too long'
+   case (0)                                                ! there were no changes made to the window
+   case default
+      ladd=original_input_length-ic
+      if(ichar+ladd > maxlengthout)then
+         write(*,*)'*substitute* new line will be too long'
+         ier1=-1
+         if(present(ierr))ierr=ier1
+         return
+      endif
+      if(ic < len(targetline))then
+         dum1(ichar:)=targetline(ic:max(ic,original_input_length))
+      endif
+      targetline=dum1(:maxlengthout)
+   end select
+   if(present(ierr))ierr=ier1
+!-----------------------------------------------------------------------------------------------------------------------------------
+end subroutine substitute
+!===================================================================================================================================
+!()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()!
+!===================================================================================================================================
+! NAME
+!    isnumber(3f) - [M_strings:NUMERIC] determine if a string represents a number
+!    (LICENSE:PD)
+!
+! SYNOPSIS
+!    function isnumber(str,msg)
+!
+!     character(len=*),intent(in)  :: str
+!     character(len=:),intent(out),allocatable,optional  :: msg
+!
+! DESCRIPTION
+!     ISNUMBER(3f) returns a value greater than zero if the string represents
+!     a number, and a number less than or equal to zero if it is a bad number.
+!     Blank characters are ignored.
+!
+! OPTIONS
+!     str  the string to evaluate as to whether it represents a numeric value
+!          or not
+!     msg  An optional message describing the string
+!
+! RETURNS
+!     isnumber  the following values are returned
+!
+!                1 for an integer             [-+]NNNNN
+!                2 for a whole number         [-+]NNNNN.
+!                3 for a real value           [-+]NNNNN.MMMM
+!                4 for a exponential value    [-+]NNNNN.MMMM[-+]LLLL
+!                                             [-+]NNNNN.MMMM[ed][-+]LLLL
+!
+!               values less than 1 represent an error
+!
+! EXAMPLES
+!   As the example shows, you can use an internal READ(3f) along with the
+!   IOSTAT= parameter to check (and read) a string as well.
+!
+!     program demo_isnumber
+!     use M_strings, only : isnumber
+!     implicit none
+!     character(len=256) :: line
+!     real               :: value
+!     integer            :: ios
+!     integer            :: answer
+!     character(len=256) :: message
+!     character(len=:),allocatable :: description
+!        write(*,*)'Begin entering values, one per line'
+!        do
+!           read(*,'(a)',iostat=ios)line
+!           !
+!           ! try string as number using list-directed input
+!           line=''
+!           read(line,*,iostat=ios,iomsg=message) value
+!           if(ios == 0)then
+!              write(*,*)'VALUE=',value
+!           elseif( is_iostat_end(ios) ) then
+!              stop 'end of file'
+!           else
+!              write(*,*)'ERROR:',ios,trim(message)
+!           endif
+!           !
+!           ! try string using isnumber(3f)
+!           answer=isnumber(line,msg=description)
+!           if(answer > 0)then
+!              write(*,*) &
+!              & ' for ',trim(line),' ',answer,':',description
+!           else
+!              write(*,*) &
+!              & ' ERROR for ',trim(line),' ',answer,':',description
+!           endif
+!           !
+!        enddo
+!     end program demo_isnumber
+!
+!  Example run
+!
+!    > Begin entering values
+!    > ERROR:          -1 End of file
+!    >  ERROR for            -1 :null string
+!    >10
+!    > VALUE=   10.0000000
+!    >  for 10            1 :integer
+!    >20
+!    > VALUE=   20.0000000
+!    >  for 20            1 :integer
+!    >20.
+!    > VALUE=   20.0000000
+!    >  for 20.            2 :whole number
+!    >30.1
+!    > VALUE=   30.1000004
+!    >  for 30.1            3 :real number
+!    >3e1
+!    > VALUE=   30.0000000
+!    >  for 3e1            4 :value with exponent
+!    >1-2
+!    > VALUE=   9.99999978E-03
+!    >  for 1-2            4 :value with exponent
+!    >100.22d-4
+!    > VALUE=   1.00220004E-02
+!    >  for 100.22d-4            4 :value with exponent
+!    >1--2
+!    > ERROR:        5010 Bad real number in item 1 of list input
+!    >  ERROR for 1--2           -5 :bad number
+!    >e
+!    > ERROR:        5010 Bad real number in item 1 of list input
+!    >  ERROR for e           -6 :missing leading value before exponent
+!    >e1
+!    > ERROR:        5010 Bad real number in item 1 of list input
+!    >  ERROR for e1           -6 :missing leading value before exponent
+!    >1e
+!    > ERROR:        5010 Bad real number in item 1 of list input
+!    >  ERROR for 1e           -3 :missing exponent
+!    >1e+
+!    > ERROR:        5010 Bad real number in item 1 of list input
+!    >  ERROR for 1e+           -4 :missing exponent after sign
+!    >1e+2.0
+!    > ERROR:        5010 Bad real number in item 1 of list input
+!    >  ERROR for 1e+2.0           -5 :bad number
+!
+! AUTHOR
+!    John S. Urban
+!
+! LICENSE
+!    Public Domain
+function isNumber(string,msg,verbose)
+implicit none
+
+! ident_1="@(#)M_strings::isnumber(3f): Determines if a string is a number of not."
+
+character(len=*),intent(in)    :: string
+character(len=:),intent(out),allocatable,optional :: msg
+logical,intent(in),optional                      :: verbose
+integer                      :: isnumber
+
+integer             :: i,iend
+character(len=1),allocatable :: z(:)
+character(len=:),allocatable :: message
+logical                      :: founddigit
+logical                      :: verbose_local
+
+   i=1
+   founddigit=.false.
+   isnumber=0
+   z=s2a(trim(nospace(string)))
+   iend=size(z)
+   message='not a number'
+   if(present(verbose))then
+      verbose_local=verbose
+   else
+      verbose_local=.false.
+   endif
+   DONE : block
+      if(iend == 0)then
+         isnumber=-1                   ! string is null
+         message='null string'
+         exit DONE
+      endif
+
+      if(index('+-',z(i)) /= 0) i=i+1  ! skip optional leading sign
+      if(i > iend)then
+         isnumber=-2                   ! string was just a sign
+         message='just a sign'
+         exit DONE
+      endif
+
+      call next()                      ! position I to next non-digit or end of string+1
+
+      if(i > iend)then
+         isnumber=1                    ! [+-]NNNNNN
+         message='integer'
+         exit DONE
+      endif
+      if(z(i) == '.')then              ! a period would be OK at this point
+         i=i+1
+      endif
+
+      if(i > iend)then                ! [+-]NNNNNN.
+         isnumber=2
+         message='whole number'
+         exit DONE
+      endif
+
+      call next()                      ! position I to next non-digit or end of string+1
+      if(i > iend)then
+         isnumber=3                    ! [+-]NNNNNN.MMMM
+         message='real number'
+         exit DONE
+      endif
+
+      if(index('eEdD',z(i)) /= 0)then
+         i=i+1
+         if(i == 2)then
+            isnumber=-6                   ! [+-]NNNNNN[.[MMMM]]e but a value must follow
+            message='missing leading value before exponent'
+            exit DONE
+         endif
+      endif
+      if(i > iend)then
+         isnumber=-3                   ! [+-]NNNNNN[.[MMMM]]e but a value must follow
+         message='missing exponent'
+         exit DONE
+      endif
+      if(.not.founddigit)then
+         isnumber=-7
+         message='missing value before exponent'
+         exit DONE
+      endif
+      if(index('+-',z(i)) /= 0) i=i+1
+      if(i > iend)then
+         isnumber=-4                   ! [+-]NNNNNN[.[MMMM]]e[+-] but a value must follow
+         message='missing exponent after sign'
+         exit DONE
+      endif
+      call next()                      ! position I to next non-digit or end of string+1
+      if(i > iend)then
+         isnumber=4                    ! [+-]NNNNNN.MMMMe[+-]LL
+         message='value with exponent'
+         exit DONE
+      endif
+      isnumber=-5
+      message='bad number'
+   endblock DONE
+   if(verbose_local)then
+      write(*,*)trim(string)//' is '//message
+   endif
+   if(present(msg))then
+      msg=message
+   endif
+
+contains
+   subroutine next() ! move to next non-digit or end of string+1
+      integer :: j
+      do j=i,iend
+         if(.not.isdigit(z(j)))then
+            exit
+         endif
+         founddigit=.true.
+         if(verbose_local) write(*,*)'I=',i,' J=',j,' Z(j)=',z(j)
+      enddo
+      i=j
+      if(verbose_local)then
+         write(*,*)'I and J=',i
+         if(i <= iend) then
+            write(*,*)'Z(I)=',z(i)
+         else
+            write(*,*)'====>'
+         endif
+      endif
+   end subroutine next
+end function isNumber
+!===================================================================================================================================
+!()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()!
+!===================================================================================================================================
+elemental function isdigit(ch) result(res)
+
+! ident_2="@(#)M_strings::isdigit(3f): Returns .true. if ch is a digit (0-9) and .false. otherwise"
+
+character,intent(in) :: ch
+logical              :: res
+   select case(ch)
+   case('0':'9')
+     res=.true.
+   case default
+     res=.false.
+   end select
+end function isdigit
+!===================================================================================================================================
+!()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()!
+!===================================================================================================================================
+! NAME
+!    nospace(3f) - [M_strings:WHITESPACE] remove all whitespace from
+!    input string
+!    (LICENSE:PD)
+!
+! SYNOPSIS
+!    function nospace(str) - remove all whitespace from input string
+!
+!     character(len=*),intent(in)          :: str
+!     character(len=:),allocatable         :: nospace
+!
+! DESCRIPTION
+!    nospace(3f) removes space, tab, carriage return, new line, vertical
+!    tab, formfeed and null characters (called "whitespace"). The output
+!    is returned trimmed.
+!
+! EXAMPLES
+!   Sample program:
+!
+!     program demo_nospace
+!     use M_strings, only: nospace
+!     implicit none
+!     character(len=:),allocatable  :: s
+!        s='  This     is      a     test  '
+!        write(*,*) 'original input string is ....',s
+!        write(*,*) 'processed output string is ...',nospace(s)
+!        if(nospace(s) == 'Thisisatest')then
+!           write(*,*)'nospace test passed'
+!        else
+!           write(*,*)'nospace test error'
+!        endif
+!     end program demo_nospace
+!
+!   Expected output
+!
+!     original input string is ....  This     is      a     test
+!     processed output string is ...Thisisatest
+!     nospace test passed
+!
+! AUTHOR
+!    John S. Urban
+!
+! LICENSE
+!    Public Domain
+function nospace(line)
+
+! ident_3="@(#)M_strings::nospace(3f): remove all whitespace from input string"
+
+character(len=*),intent(in)    ::  line             ! remove whitespace from this string and return it
+character(len=:),allocatable   ::  nospace          ! returned string
+integer                        ::  ipos             ! position to place next output character at
+integer                        ::  i                ! counter to increment from beginning to end of input string
+!-----------------------------------------------------------------------------------------------------------------------------------
+   allocate(nospace,mold=line)                      ! initially make output line length of input line
+   nospace(:len_trim(nospace))=' '
+   ipos=0
+   do i=1,len_trim(line)                            ! increment from first to last character of the input line
+      if ( isspace( line(i:i) ) ) cycle             ! if a blank is encountered skip it
+      ipos=ipos+1                                   ! increment count of non-blank characters found
+      nospace(ipos:ipos)=line(i:i)                  ! store non-blank character in output
+   enddo
+   nospace=trim(nospace)                            ! blank out unpacked part of line
+end function nospace
+!===================================================================================================================================
+!()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()!
+!===================================================================================================================================
+!>
+!!##NAME
+!!     isspace(3f) - [M_strings:COMPARE] returns .true. if character is a
+!!     null, space, tab, carriage return, new line, vertical tab, or formfeed
+!!     (LICENSE:PD)
+!!
+!!##SYNOPSIS
+!!
+!!
+!!    elemental function isspace(onechar)
+!!
+!!     character,intent(in) :: onechar
+!!     logical              :: isspace
+!!
+!!##DESCRIPTION
+!!     isspace(3f) returns .true. if character is a null, space, tab,
+!!     carriage return, new line, vertical tab, or formfeed
+!!
+!!##OPTIONS
+!!    onechar  character to test
+!!
+!!##RETURNS
+!!    isspace  returns true if character is ASCII white space
+!!
+!!##EXAMPLES
+!!
+!!  Sample program:
+!!
+!!     program demo_isspace
+!!     use M_strings, only : isspace
+!!     implicit none
+!!     integer                    :: i
+!!     character(len=1),parameter :: string(*)=[(char(i),i=0,127)]
+!!        write(*,'(20(g0,1x))')'ISSPACE: ', &
+!!        & ichar(pack( string, isspace(string) ))
+!!     end program demo_isspace
+!!
+!!   Results:
+!!
+!!    ISSPACE:  0 9 10 11 12 13 32
+!!
+!!##AUTHOR
+!!     John S. Urban
+!!
+!!##LICENSE
+!!     Public Domain
+elemental function isspace(ch) result(res)
+
+! ident_63="@(#)M_strings::isspace(3f): true if null,space,tab,return,new line,vertical tab, or formfeed"
+
+character,intent(in) :: ch
+logical              :: res
+   select case(ch)
+   case(' ')                 ! space(32)
+     res=.true.
+   case(char(0))             ! null(0)
+     res=.true.
+   case(char(9):char(13))    ! tab(9), new line(10), vertical tab(11), formfeed(12), carriage return(13),
+     res=.true.
+   case default
+     res=.false.
+   end select
+end function isspace
+!===================================================================================================================================
+!()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()!
+!===================================================================================================================================
+subroutine split(input_line,array,delimiters,order,nulls)
+!-----------------------------------------------------------------------------------------------------------------------------------
+
+!character(len=*),parameter::ident_7="&
+!&@(#)M_strings::split(3f): parse string on delimiter characters and store tokens into an allocatable array"
+
+!  John S. Urban
+!-----------------------------------------------------------------------------------------------------------------------------------
+intrinsic index, min, present, len
+!-----------------------------------------------------------------------------------------------------------------------------------
+!  given a line of structure " par1 par2 par3 ... parn " store each par(n) into a separate variable in array.
+!    o by default adjacent delimiters in the input string do not create an empty string in the output array
+!    o no quoting of delimiters is supported
+character(len=*),intent(in)              :: input_line  ! input string to tokenize
+character(len=*),optional,intent(in)     :: delimiters  ! list of delimiter characters
+character(len=*),optional,intent(in)     :: order       ! order of output array sequential|[reverse|right]
+character(len=*),optional,intent(in)     :: nulls       ! return strings composed of delimiters or not ignore|return|ignoreend
+character(len=:),allocatable,intent(out) :: array(:)    ! output array of tokens
+!-----------------------------------------------------------------------------------------------------------------------------------
+integer                       :: n                      ! max number of strings INPUT_LINE could split into if all delimiter
+integer,allocatable           :: ibegin(:)              ! positions in input string where tokens start
+integer,allocatable           :: iterm(:)               ! positions in input string where tokens end
+character(len=:),allocatable  :: dlim                   ! string containing delimiter characters
+character(len=:),allocatable  :: ordr                   ! string containing order keyword
+character(len=:),allocatable  :: nlls                   ! string containing nulls keyword
+integer                       :: ii,iiii                ! loop parameters used to control print order
+integer                       :: icount                 ! number of tokens found
+integer                       :: ilen                   ! length of input string with trailing spaces trimmed
+integer                       :: i10,i20,i30            ! loop counters
+integer                       :: icol                   ! pointer into input string as it is being parsed
+integer                       :: idlim                  ! number of delimiter characters
+integer                       :: ifound                 ! where next delimiter character is found in remaining input string data
+integer                       :: inotnull               ! count strings not composed of delimiters
+integer                       :: ireturn                ! number of tokens returned
+integer                       :: imax                   ! length of longest token
+!-----------------------------------------------------------------------------------------------------------------------------------
+   ! decide on value for optional DELIMITERS parameter
+   if (present(delimiters)) then                                     ! optional delimiter list was present
+      if(delimiters /= '')then                                       ! if DELIMITERS was specified and not null use it
+         dlim=delimiters
+      else                                                           ! DELIMITERS was specified on call as empty string
+         dlim=' '//char(9)//char(10)//char(11)//char(12)//char(13)//char(0) ! use default delimiter when not specified
+      endif
+   else                                                              ! no delimiter value was specified
+      dlim=' '//char(9)//char(10)//char(11)//char(12)//char(13)//char(0)    ! use default delimiter when not specified
+   endif
+   idlim=len(dlim)                                                   ! dlim a lot of blanks on some machines if dlim is a big string
+!-----------------------------------------------------------------------------------------------------------------------------------
+   if(present(order))then; ordr=lower(adjustl(order)); else; ordr='sequential'; endif ! decide on value for optional ORDER parameter
+   if(present(nulls))then; nlls=lower(adjustl(nulls)); else; nlls='ignore'    ; endif ! optional parameter
+!-----------------------------------------------------------------------------------------------------------------------------------
+   n=len(input_line)+1                        ! max number of strings INPUT_LINE could split into if all delimiter
+   allocate(ibegin(n))                        ! allocate enough space to hold starting location of tokens if string all tokens
+   allocate(iterm(n))                         ! allocate enough space to hold ending location of tokens if string all tokens
+   ibegin(:)=1
+   iterm(:)=1
+!-----------------------------------------------------------------------------------------------------------------------------------
+   ilen=len(input_line)                                           ! ILEN is the column position of the last non-blank character
+   icount=0                                                       ! how many tokens found
+   inotnull=0                                                     ! how many tokens found not composed of delimiters
+   imax=0                                                         ! length of longest token found
+!-----------------------------------------------------------------------------------------------------------------------------------
+   select case (ilen)
+!-----------------------------------------------------------------------------------------------------------------------------------
+   case (:0)                                                      ! command was totally blank
+!-----------------------------------------------------------------------------------------------------------------------------------
+   case default                                                   ! there is at least one non-delimiter in INPUT_LINE if get here
+      icol=1                                                      ! initialize pointer into input line
+      INFINITE: do i30=1,ilen,1                                   ! store into each array element
+         ibegin(i30)=icol                                         ! assume start new token on the character
+         if(index(dlim(1:idlim),input_line(icol:icol)) == 0)then  ! if current character is not a delimiter
+            iterm(i30)=ilen                                       ! initially assume no more tokens
+            do i10=1,idlim                                        ! search for next delimiter
+               ifound=index(input_line(ibegin(i30):ilen),dlim(i10:i10))
+               IF(ifound > 0)then
+                  iterm(i30)=min(iterm(i30),ifound+ibegin(i30)-2)
+               endif
+            enddo
+            icol=iterm(i30)+2                                     ! next place to look as found end of this token
+            inotnull=inotnull+1                                   ! increment count of number of tokens not composed of delimiters
+         else                                                     ! character is a delimiter for a null string
+            iterm(i30)=icol-1                                     ! record assumed end of string. Will be less than beginning
+            icol=icol+1                                           ! advance pointer into input string
+         endif
+         imax=max(imax,iterm(i30)-ibegin(i30)+1)
+         icount=i30                                               ! increment count of number of tokens found
+         if(icol > ilen)then                                     ! no text left
+            exit INFINITE
+         endif
+      enddo INFINITE
+!-----------------------------------------------------------------------------------------------------------------------------------
+   end select
+!-----------------------------------------------------------------------------------------------------------------------------------
+   select case (trim(adjustl(nlls)))
+   case ('ignore','','ignoreend')
+      ireturn=inotnull
+   case default
+      ireturn=icount
+   end select
+   allocate(character(len=imax) :: array(ireturn))                ! allocate the array to return
+   !allocate(array(ireturn))                                       ! allocate the array to turn
+!-----------------------------------------------------------------------------------------------------------------------------------
+   select case (trim(adjustl(ordr)))                              ! decide which order to store tokens
+   case ('reverse','right') ; ii=ireturn ; iiii=-1                ! last to first
+   case default             ; ii=1       ; iiii=1                 ! first to last
+   end select
+!-----------------------------------------------------------------------------------------------------------------------------------
+   do i20=1,icount                                                ! fill the array with the tokens that were found
+      if(iterm(i20) < ibegin(i20))then
+         select case (trim(adjustl(nlls)))
+         case ('ignore','','ignoreend')
+         case default
+            array(ii)=' '
+            ii=ii+iiii
+         end select
+      else
+         array(ii)=input_line(ibegin(i20):iterm(i20))
+         ii=ii+iiii
+      endif
+   enddo
+!-----------------------------------------------------------------------------------------------------------------------------------
+   end subroutine split
+!===================================================================================================================================
+!()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()!
+!===================================================================================================================================
+elemental pure function upper(str,begin,end) result (string)
+
+!character(len=*),parameter::ident_21="@(#)M_strings::upper(3f): Changes a string to uppercase"
+
+character(*), intent(In)      :: str                 ! inpout string to convert to all uppercase
+integer, intent(in), optional :: begin,end
+character(len(str))           :: string              ! output string that contains no miniscule letters
+integer                       :: i                   ! loop counter
+integer                       :: ibegin,iend
+   string = str                                      ! initialize output string to input string
+
+   ibegin = 1
+   if (present(begin))then
+      ibegin = max(ibegin,begin)
+   endif
+
+   iend = len_trim(str)
+   if (present(end))then
+      iend= min(iend,end)
+   endif
+
+   do i = ibegin, iend                               ! step thru each letter in the string in specified range
+       select case (str(i:i))
+       case ('a':'z')                                ! located miniscule letter
+          string(i:i) = char(iachar(str(i:i))-32)    ! change miniscule letter to uppercase
+       end select
+   end do
+
+end function upper
+!===================================================================================================================================
+!()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()!
+!===================================================================================================================================
+elemental pure function lower(str,begin,end) result (string)
+
+!character(len=*),parameter::ident_22="@(#)M_strings::lower(3f): Changes a string to lowercase over specified range"
+
+character(*), intent(In)     :: str
+character(len(str))          :: string
+integer,intent(in),optional  :: begin, end
+integer                      :: i
+integer                      :: ibegin, iend
+   string = str
+
+   ibegin = 1
+   if (present(begin))then
+      ibegin = max(ibegin,begin)
+   endif
+
+   iend = len_trim(str)
+   if (present(end))then
+      iend= min(iend,end)
+   endif
+
+   do i = ibegin, iend                               ! step thru each letter in the string in specified range
+      select case (str(i:i))
+      case ('A':'Z')
+         string(i:i) = char(iachar(str(i:i))+32)     ! change letter to miniscule
+      case default
+      end select
+   end do
+
+end function lower
+!===================================================================================================================================
+!()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()!
+!===================================================================================================================================
+pure function s2a(string)  RESULT (array)
+
+!character(len=*),parameter::ident_24="@(#)M_strings::s2a(3fp): function to copy string(1:Clen(string)) to char array"
+
+character(len=*),intent(in) :: string
+character(len=1)            :: array(len(string))
+integer                     :: i
+! ----------------------------------------------------------------------------------------------------------------------------------
+   forall(i=1:len(string)) array(i) = string(i:i)
+! ----------------------------------------------------------------------------------------------------------------------------------
+end function s2a
+!===================================================================================================================================
+!()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()!
+!===================================================================================================================================
+function i2s(ivalue,fmt) result(outstr)
+
+!character(len=*),parameter::ident_47="@(#)M_strings::i2s(3fp): private function returns string given integer value"
+
+integer,intent(in)           :: ivalue                         ! input value to convert to a string
+character(len=*),intent(in),optional :: fmt
+character(len=:),allocatable :: outstr                         ! output string to generate
+character(len=80)            :: string
+   if(present(fmt))then
+      call value_to_string(ivalue,string,fmt=fmt)
+   else
+      call value_to_string(ivalue,string)
+   endif
+   outstr=trim(string)
+end function i2s
+!===================================================================================================================================
+subroutine value_to_string(gval,chars,length,err,fmt,trimz)
+
+!character(len=*),parameter::ident_40="@(#)M_strings::value_to_string(3fp): subroutine returns a string from a value"
+
+class(*),intent(in)                      :: gval
+character(len=*),intent(out)             :: chars
+integer,intent(out),optional             :: length
+integer,optional                         :: err
+integer                                  :: err_local
+character(len=*),optional,intent(in)     :: fmt         ! format to write value with
+logical,intent(in),optional              :: trimz
+character(len=:),allocatable             :: fmt_local
+character(len=1024)                      :: msg
+
+!  Notice that the value GVAL can be any of several types ( INTEGER,REAL,DOUBLEPRECISION,LOGICAL)
+
+   if (present(fmt)) then
+      select type(gval)
+      type is (integer)
+         fmt_local='(i0)'
+         if(fmt /= '') fmt_local=fmt
+         write(chars,fmt_local,iostat=err_local,iomsg=msg)gval
+      type is (real)
+         fmt_local='(bz,g23.10e3)'
+         fmt_local='(bz,g0.8)'
+         if(fmt /= '') fmt_local=fmt
+         write(chars,fmt_local,iostat=err_local,iomsg=msg)gval
+      type is (doubleprecision)
+         fmt_local='(bz,g0)'
+         if(fmt /= '') fmt_local=fmt
+         write(chars,fmt_local,iostat=err_local,iomsg=msg)gval
+      type is (logical)
+         fmt_local='(l1)'
+         if(fmt /= '') fmt_local=fmt
+         write(chars,fmt_local,iostat=err_local,iomsg=msg)gval
+      class default
+         write(*,*)'*value_to_string* UNKNOWN TYPE'
+         chars=' '
+      end select
+      if(fmt == '') then
+         chars=adjustl(chars)
+         call trimzeros(chars)
+      endif
+   else                                                  ! no explicit format option present
+      err_local=-1
+      select type(gval)
+      type is (integer)
+         write(chars,*,iostat=err_local,iomsg=msg)gval
+      type is (real)
+         write(chars,*,iostat=err_local,iomsg=msg)gval
+      type is (doubleprecision)
+         write(chars,*,iostat=err_local,iomsg=msg)gval
+      type is (logical)
+         write(chars,*,iostat=err_local,iomsg=msg)gval
+      class default
+         chars=''
+      end select
+      chars=adjustl(chars)
+      if(index(chars,'.') /= 0) call trimzeros(chars)
+   endif
+   if(present(trimz))then
+      if(trimz)then
+         chars=adjustl(chars)
+         call trimzeros(chars)
+      endif
+   endif
+
+   if(present(length)) then
+      length=len_trim(chars)
+   endif
+
+   if(present(err)) then
+      err=err_local
+   elseif(err_local /= 0)then
+      !! cannot currently do I/O from a function being called from I/O
+      !!write(ERROR_UNIT,'(a)')'*value_to_string* WARNING:['//trim(msg)//']'
+      chars=chars//' *value_to_string* WARNING:['//trim(msg)//']'
+   endif
+
+end subroutine value_to_string
+!===================================================================================================================================
+!()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()!
+!===================================================================================================================================
+function merge_str(str1,str2,expr) result(strout)
+! for some reason the MERGE(3f) intrinsic requires the strings it compares to be of equal length
+! make an alias for MERGE(3f) that makes the lengths the same before doing the comparison by padding the shorter one with spaces
+
+!character(len=*),parameter::ident_37="@(#)M_strings::merge_str(3f): pads first and second arguments to MERGE(3f) to same length"
+
+character(len=*),intent(in)     :: str1
+character(len=*),intent(in)     :: str2
+logical,intent(in)              :: expr
+character(len=:),allocatable    :: strout
+integer                         :: big
+   big=max(len(str1),len(str2))
+   strout=trim(merge(lenset(str1,big),lenset(str2,big),expr))
+end function merge_str
+!===================================================================================================================================
+!()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()!
+!===================================================================================================================================
+subroutine notabs(INSTR,OUTSTR,ILEN)
+
+!character(len=*),parameter::ident_31="&
+!&@(#)M_strings::notabs(3f): convert tabs to spaces while maintaining columns, remove CRLF chars"
+
+CHARACTER(LEN=*),INTENT(IN)   :: instr        ! input line to scan for tab characters
+CHARACTER(LEN=*),INTENT(OUT)  :: outstr       ! tab-expanded version of INSTR produced
+INTEGER,INTENT(OUT)           :: ilen         ! column position of last character put into output string
+                                              ! that is, ILEN holds the position of the last non-blank character in OUTSTR
+!===================================================================================================================================
+INTEGER,PARAMETER             :: tabsize=8    ! assume a tab stop is set every 8th column
+INTEGER                       :: ipos         ! position in OUTSTR to put next character of INSTR
+INTEGER                       :: lenin        ! length of input string trimmed of trailing spaces
+INTEGER                       :: lenout       ! number of characters output string can hold
+INTEGER                       :: istep        ! counter that advances thru input string INSTR one character at a time
+CHARACTER(LEN=1)              :: c            ! character in input line being processed
+INTEGER                       :: iade         ! ADE (ASCII Decimal Equivalent) of character being tested
+!===================================================================================================================================
+   IPOS=1                                     ! where to put next character in output string OUTSTR
+   lenin=LEN(instr)                           ! length of character variable INSTR
+   lenin=LEN_TRIM(instr(1:lenin))             ! length of INSTR trimmed of trailing spaces
+   lenout=LEN(outstr)                         ! number of characters output string OUTSTR can hold
+   OUTSTR=" "                                 ! this SHOULD blank-fill string, a buggy machine required a loop to set all characters
+!===================================================================================================================================
+      SCAN_LINE: DO istep=1,lenin             ! look through input string one character at a time
+         c=instr(istep:istep)                 ! get next character
+         iade=ICHAR(c)                        ! get ADE of the character
+         expand_tabs : SELECT CASE (iade)     ! take different actions depending on which character was found
+         CASE(9)                              ! test if character is a tab and move pointer out to appropriate column
+            ipos = ipos + (tabsize - (MOD(ipos-1,tabsize)))
+         CASE(10,13)                          ! convert carriage-return and new-line to space ,typically to handle DOS-format files
+            ipos=ipos+1
+         CASE DEFAULT                         ! c is anything else other than a tab,newline,or return  insert it in output string
+            IF(ipos > lenout)THEN
+               write(*,*)"*notabs* output string overflow"
+               EXIT
+            ELSE
+               outstr(ipos:ipos)=c
+               ipos=ipos+1
+            ENDIF
+         END SELECT expand_tabs
+      enddo SCAN_LINE
+!===================================================================================================================================
+      ipos=MIN(ipos,lenout)                   ! tabs or newline or return characters or last character might have gone too far
+      ilen=LEN_TRIM(outstr(:ipos))            ! trim trailing spaces
+!===================================================================================================================================
+END SUBROUTINE notabs
+!===================================================================================================================================
+!()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()!
+!===================================================================================================================================
+elemental function noesc(INSTR)
+! ident_48="@(#) M_strings noesc(3f) convert non-printable characters to a space"
+character(len=*),intent(in) :: INSTR      ! string that might contain nonprintable characters
+character(len=len(instr))   :: noesc
+integer                     :: ic,i10
+   noesc=''                               ! initialize output string
+   do i10=1,len_trim(INSTR(1:len(INSTR)))
+      ic=iachar(INSTR(i10:i10))
+      if(ic <= 31.or.ic == 127)then       ! find characters with ADE of 0-31, 127
+         noesc(I10:I10)=' '               ! replace non-printable characters with a space
+      else
+         noesc(I10:I10)=INSTR(i10:i10)    ! copy other characters as-is from input string to output string
+      endif
+   enddo
+end function noesc
+!===================================================================================================================================
+!()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()!
+!===================================================================================================================================
+subroutine where_write_message(where,msg)
+! ident_2="@(#)M_journal::where_write_message(3fp): basic message routine used for journal files"
+character(len=*),intent(in)  :: where
+character(len=*),intent(in)  :: msg
+logical,save                       :: trailopen=.false.
+integer,save                       :: itrail
+character,save                     :: comment='#'
+integer                            :: i
+integer                            :: ios
+integer                            :: times             ! number of times written to my_stdout
+character(len=3)                   :: adv               ! whether remaining writes from this call use advancing I/O
+character(len=4096)                :: mssge
+   adv='yes'
+   times=0
+   do i=1,len_trim(where)
+      select case(where(i:i))
+      case('T','t')
+         if(trailopen) then
+            write(itrail,'(a)',advance=adv)trim(msg)
+         endif
+      case('S','s')
+         write(my_stdout,'(a)',advance=adv)trim(msg)
+         times=times+1
+      case('E','e')
+         write(stderr,'(a)',advance=adv)trim(msg)
+         times=times+1
+      case('+'); adv='no'
+      case('>'); debug=.true.
+      case('<'); debug=.false.
+      case('N')                                                   ! new name for my_stdout
+         if(msg /= ' '.and.msg /= '#N#'.and.msg /= '"#N#"')then   ! if filename not special or blank open new file
+            close(unit=last_int,iostat=ios)
+            open(unit=last_int,file=adjustl(trim(msg)),iostat=ios)
+            if(ios == 0)then
+               my_stdout=last_int
+            else
+               write(*,*)'*journal* error opening redirected output file, ioerr=',ios
+               write(*,*)'*journal* msg='//trim(msg)
+            endif
+         elseif(msg == ' ')then
+            close(unit=last_int,iostat=ios)
+            my_stdout=6
+         endif
+      case('C','c')
+         if(trailopen)then
+            write(itrail,'(3a)',advance=adv)comment,trim(msg)
+         elseif(times == 0)then
+            !! write(my_stdout,'(2a)',advance=adv)trim(msg)
+            !! times=times+1
+         endif
+      case('D','d')
+         if(debug)then
+            if(trailopen)then
+               write(itrail,'(4a)',advance=adv)comment,'DEBUG: ',trim(msg)
+            elseif(times == 0)then
+               write(my_stdout,'(3a)',advance=adv)'DEBUG:',trim(msg)
+               times=times+1
+            endif
+         endif
+      case('F','f')
+         flush(unit=itrail,iostat=ios,iomsg=mssge)
+         if(ios /= 0)then
+            write(*,'(a)') trim(mssge)
+         endif
+      case('A','a')
+         if(msg /= '')then
+            open(newunit=itrail,status='unknown',access='sequential',file=adjustl(trim(msg)),&
+            & form='formatted',iostat=ios,position='append')
+            trailopen=.true.
+         endif
+      case('O','o')
+         if(msg /= '')then
+            open(newunit=itrail,status='unknown',access='sequential', file=adjustl(trim(msg)),form='formatted',iostat=ios)
+            trailopen=.true.
+         else
+            if(trailopen)then
+               write(itrail,'(4a)',advance=adv)comment,'closing trail file:',trim(msg)
+            endif
+            close(unit=itrail,iostat=ios)
+            trailopen=.false.
+         endif
+      case default
+         write(my_stdout,'(a)',advance=adv)'*journal* bad WHERE value '//trim(where)//' when msg=['//trim(msg)//']'
+      end select
+   enddo
+end subroutine where_write_message
+
+subroutine where_write_message_all(where, g0, g1, g2, g3, g4, g5, g6, g7, g8, g9, sep)
+implicit none
+! ident_5="@(#)M_journal::where_write_message_all(3f): writes a message to a string composed of any standard scalar types"
+character(len=*),intent(in)   :: where
+class(*),intent(in)           :: g0
+class(*),intent(in),optional  :: g1, g2, g3, g4, g5, g6, g7, g8 ,g9
+character(len=*),intent(in),optional :: sep
+call where_write_message(where,str(g0, g1, g2, g3, g4, g5, g6, g7, g8, g9,sep))
+end subroutine where_write_message_all
+
+subroutine write_message_only(message)
+! ident_6="@(#)M_journal::write_message_only(3fp): calls JOURNAL('sc',message)"
+character(len=*),intent(in)          :: message
+   call where_write_message('sc',trim(message))
+end subroutine write_message_only
+
+function msg_scalar(generic0, generic1, generic2, generic3, generic4, generic5, generic6, generic7, generic8, generic9, &
+                  & generica, genericb, genericc, genericd, generice, genericf, genericg, generich, generici, genericj, &
+                  & sep)
+! ident_2="@(#)M_io::msg_scalar(3fp): writes a message to a string composed of any standard scalar types"
+class(*),intent(in),optional  :: generic0, generic1, generic2, generic3, generic4
+class(*),intent(in),optional  :: generic5, generic6, generic7, generic8, generic9
+class(*),intent(in),optional  :: generica, genericb, genericc, genericd, generice
+class(*),intent(in),optional  :: genericf, genericg, generich, generici, genericj
+character(len=*),intent(in),optional :: sep
+character(len=:),allocatable  :: sep_local
+character(len=:), allocatable :: msg_scalar
+character(len=4096)           :: line
+integer                       :: istart
+integer                       :: increment
+   if(present(sep))then
+         increment=len(sep)+1
+         sep_local=sep
+   else
+      sep_local=' '
+      increment=2
+   endif
+   istart=1
+   line=''
+   if(present(generic0))call print_generic(generic0)
+   if(present(generic1))call print_generic(generic1)
+   if(present(generic2))call print_generic(generic2)
+   if(present(generic3))call print_generic(generic3)
+   if(present(generic4))call print_generic(generic4)
+   if(present(generic5))call print_generic(generic5)
+   if(present(generic6))call print_generic(generic6)
+   if(present(generic7))call print_generic(generic7)
+   if(present(generic8))call print_generic(generic8)
+   if(present(generic9))call print_generic(generic9)
+   if(present(generica))call print_generic(generica)
+   if(present(genericb))call print_generic(genericb)
+   if(present(genericc))call print_generic(genericc)
+   if(present(genericd))call print_generic(genericd)
+   if(present(generice))call print_generic(generice)
+   if(present(genericf))call print_generic(genericf)
+   if(present(genericg))call print_generic(genericg)
+   if(present(generich))call print_generic(generich)
+   if(present(generici))call print_generic(generici)
+   if(present(genericj))call print_generic(genericj)
+   msg_scalar=trim(line)
+contains
+
+subroutine print_generic(generic)
+!use, intrinsic :: iso_fortran_env, only : int8, int16, int32, biggest=>int64, real32, real64, dp=>real128
+use,intrinsic :: iso_fortran_env, only : int8, int16, int32, int64, real32, real64, real128
+class(*),intent(in) :: generic
+   select type(generic)
+      type is (integer(kind=int8));     write(line(istart:),'(i0)') generic
+      type is (integer(kind=int16));    write(line(istart:),'(i0)') generic
+      type is (integer(kind=int32));    write(line(istart:),'(i0)') generic
+      type is (integer(kind=int64));    write(line(istart:),'(i0)') generic
+      type is (real(kind=real32));      write(line(istart:),'(1pg0)') generic
+      type is (real(kind=real64));      write(line(istart:),'(1pg0)') generic
+#ifdef FLOAT128
+      type is (real(kind=real128));     write(line(istart:),'(1pg0)') generic
+#endif
+      type is (logical);                write(line(istart:),'(l1)') generic
+      type is (character(len=*));       write(line(istart:),'(a)') trim(generic)
+      type is (complex);                write(line(istart:),'("(",1pg0,",",1pg0,")")') generic
+   end select
+   istart=len_trim(line)+increment
+   line=trim(line)//sep_local
+end subroutine print_generic
+
+end function msg_scalar
+
+function msg_one(generic0,generic1, generic2, generic3, generic4, generic5, generic6, generic7, generic8, generic9,sep)
+implicit none
+! ident_3="@(#)M_io::msg_one(3fp): writes a message to a string composed of any standard one dimensional types"
+class(*),intent(in)           :: generic0(:)
+class(*),intent(in),optional  :: generic1(:), generic2(:), generic3(:), generic4(:), generic5(:)
+class(*),intent(in),optional  :: generic6(:), generic7(:), generic8(:), generic9(:)
+character(len=*),intent(in),optional :: sep
+character(len=:),allocatable  :: sep_local
+character(len=:),allocatable  :: msg_one
+character(len=4096)           :: line
+integer                       :: istart
+integer                       :: increment
+   if(present(sep))then
+      increment=len(sep)+1
+      sep_local=sep
+   else
+      sep_local=' '
+      increment=2
+   endif
+   istart=1
+   line=' '
+   call print_generic(generic0)
+   if(present(generic1))call print_generic(generic1)
+   if(present(generic2))call print_generic(generic2)
+   if(present(generic3))call print_generic(generic3)
+   if(present(generic4))call print_generic(generic4)
+   if(present(generic5))call print_generic(generic5)
+   if(present(generic6))call print_generic(generic6)
+   if(present(generic7))call print_generic(generic7)
+   if(present(generic8))call print_generic(generic8)
+   if(present(generic9))call print_generic(generic9)
+   msg_one=trim(line)
+contains
+
+subroutine print_generic(generic)
+!use, intrinsic :: iso_fortran_env, only : int8, int16, int32, biggest=>int64, real32, real64, dp=>real128
+use,intrinsic :: iso_fortran_env, only : int8, int16, int32, int64, real32, real64, real128
+class(*),intent(in),optional :: generic(:)
+integer :: i
+   select type(generic)
+      type is (integer(kind=int8));     write(line(istart:),'("[",*(i0,1x))') generic
+      type is (integer(kind=int16));    write(line(istart:),'("[",*(i0,1x))') generic
+      type is (integer(kind=int32));    write(line(istart:),'("[",*(i0,1x))') generic
+      type is (integer(kind=int64));    write(line(istart:),'("[",*(i0,1x))') generic
+      type is (real(kind=real32));      write(line(istart:),'("[",*(1pg0,1x))') generic
+      type is (real(kind=real64));      write(line(istart:),'("[",*(1pg0,1x))') generic
+#ifdef FLOAT128
+      type is (real(kind=real128));     write(line(istart:),'("[",*(1pg0,1x))') generic
+#endif
+      !type is (real(kind=real256));     write(error_unit,'(1pg0)',advance='no') generic
+      type is (logical);                write(line(istart:),'("[",*(l1,1x))') generic
+      type is (character(len=*));       write(line(istart:),'("[",:*("""",a,"""",1x))') (trim(generic(i)),i=1,size(generic))
+      type is (complex);                write(line(istart:),'("[",*("(",1pg0,",",1pg0,")",1x))') generic
+      class default
+         stop 'unknown type in *print_generic*'
+   end select
+   istart=len_trim(line)+increment
+   line=trim(line)//"]"//sep_local
+end subroutine print_generic
+
+end function msg_one
+!===================================================================================================================================
+function crop(strin) result (strout)
+
+! ident_19="@(#) M_strings crop(3f) trim leading and trailings spaces from resulting string"
+
+character(len=*),intent(in)  :: strin
+character(len=:),allocatable :: strout
+   strout=trim(adjustl(strin))
+end function crop
 !===================================================================================================================================
 end module M_io
 !===================================================================================================================================
